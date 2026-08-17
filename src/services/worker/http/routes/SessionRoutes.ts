@@ -29,7 +29,8 @@ import {
   recordClaudeCliSetupRequired,
 } from '../../../../shared/dependency-health.js';
 import { findClaudeExecutable } from '../../../../shared/find-claude-executable.js';
-import { isClassified } from '../../provider-errors.js';
+import { recordObserverFailure } from '../../../../shared/observer-health.js';
+import { isClassified, describeProviderError } from '../../provider-errors.js';
 import { classifyClaudeError } from '../../ClaudeProvider.js';
 
 const MAX_USER_PROMPT_BYTES = 256 * 1024;
@@ -208,11 +209,33 @@ export class SessionRoutes extends BaseRouteHandler {
         // controller on its next line, so aborted generators either resolve
         // normally (quota/overflow break) or hit the signal-aborted early
         // return above — this catch only ever sees non-abort rejections.
-        logger.error('SESSION', 'Generator failed', {
-          sessionId: session.sessionDbId,
-          provider,
-          error: errorMsg,
-        }, error);
+        if (isClassified(error)) {
+          // The single error-level line for a classified provider failure:
+          // code, message, action, link, and request id — same words the
+          // gateway sent. Pass the rendered string (not the Error): classified
+          // errors are user-state (quota/auth/rate-limit), not bugs, so the
+          // errorSink/captureException isn't fired for them at all.
+          logger.error('SESSION', 'Observer failed', {
+            sessionId: session.sessionDbId,
+            provider,
+            kind: error.kind,
+            ...(error.code ? { code: error.code } : {}),
+            ...(error.requestId ? { requestId: error.requestId } : {}),
+          }, describeProviderError(error));
+        } else {
+          logger.error('SESSION', 'Generator failed', {
+            sessionId: session.sessionDbId,
+            provider,
+            error: errorMsg,
+          }, error);
+        }
+        // Observer-health ledger: repeated generator failures mean observations
+        // are being dropped — session-start context warns the user via this.
+        // Classified errors carry the structured detail (code/action/link/
+        // request id) so the warning shows the same words as the log line.
+        recordObserverFailure(provider, isClassified(error)
+          ? { message: error.message, code: error.code, action: error.action, url: error.url, requestId: error.requestId }
+          : errorMsg);
         telemetryBuffer.record('session_compressed', session.sessionDbId, {
           outcome: 'error',
           provider,
@@ -296,6 +319,7 @@ export class SessionRoutes extends BaseRouteHandler {
     platformSource: z.string().optional(),
     tool_use_id: z.string().optional(),
     toolUseId: z.string().optional(),
+    idempotencyKey: z.string().optional(),
   }).passthrough();
 
   private static readonly summarizeByClaudeIdSchema = z.object({
@@ -303,7 +327,17 @@ export class SessionRoutes extends BaseRouteHandler {
     last_assistant_message: z.string().optional(),
     agentId: z.string().optional(),
     platformSource: z.string().optional(),
+    tool_use_id: z.string().optional(),
+    toolUseId: z.string().optional(),
+    idempotencyKey: z.string().optional(),
   }).passthrough();
+
+  private static firstNonEmptyString(...values: unknown[]): string | undefined {
+    for (const value of values) {
+      if (typeof value === 'string' && value.length > 0) return value;
+    }
+    return undefined;
+  }
 
   private handleObservationsByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const {
@@ -316,6 +350,7 @@ export class SessionRoutes extends BaseRouteHandler {
       agentType,
       tool_use_id,
       toolUseId,
+      idempotencyKey,
     } = req.body;
     const platformSource = this.getPlatformSourceFromRequest(req);
 
@@ -328,7 +363,7 @@ export class SessionRoutes extends BaseRouteHandler {
       platformSource,
       agentId,
       agentType,
-      toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
+      toolUseId: SessionRoutes.firstNonEmptyString(tool_use_id, toolUseId, idempotencyKey),
     });
 
     if (!result.ok) {
@@ -345,7 +380,7 @@ export class SessionRoutes extends BaseRouteHandler {
   });
 
   private handleSummarizeByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
-    const { contentSessionId, last_assistant_message, agentId } = req.body;
+    const { contentSessionId, last_assistant_message, agentId, tool_use_id, toolUseId, idempotencyKey } = req.body;
     const platformSource = this.getPlatformSourceFromRequest(req);
 
     if (agentId) {
@@ -373,7 +408,11 @@ export class SessionRoutes extends BaseRouteHandler {
     const cleanedLastAssistantMessage = last_assistant_message
       ? stripMemoryTags(String(last_assistant_message))
       : last_assistant_message;
-    await this.sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage);
+    await this.sessionManager.queueSummarize(
+      sessionDbId,
+      cleanedLastAssistantMessage,
+      SessionRoutes.firstNonEmptyString(idempotencyKey, toolUseId, tool_use_id),
+    );
 
     await this.ensureGeneratorRunning(sessionDbId, 'summarize');
 
@@ -487,6 +526,11 @@ export class SessionRoutes extends BaseRouteHandler {
 
     store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId);
 
+    // Fire-and-forget cloud sync nudge, beside the write itself so every
+    // saved prompt nudges — including cursor sessions, which skip the
+    // non-cursor branch below entirely.
+    this.dbManager.getCloudSync()?.notify();
+
     const contextInjected = this.sessionManager.getSession(sessionDbId) !== undefined;
 
     logger.debug('SESSION', 'User prompt saved', {
@@ -497,7 +541,7 @@ export class SessionRoutes extends BaseRouteHandler {
 
     if (platformSource !== 'cursor') {
       const sdkPrompt = cleanedPrompt.startsWith('/') ? cleanedPrompt.substring(1) : cleanedPrompt;
-      const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber);
+      const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
 
       const latestPrompt = store.getLatestUserPrompt(session.contentSessionId, sessionDbId);
 

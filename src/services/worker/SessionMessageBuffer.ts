@@ -50,8 +50,9 @@ export class SessionMessageBuffer {
   /**
    * Append a message. Returns the assigned id, or 0 if suppressed as a
    * duplicate. Dedup matches the old partial UNIQUE(content_session_id,
-   * tool_use_id) index: only observations that carry a toolUseId are deduped,
-   * and only against others in the same session for this worker's lifetime.
+   * tool_use_id) index: any message that carries a toolUseId (observations and
+   * summarize jobs with an idempotency key) is deduped against others in the
+   * same session for this worker's lifetime.
    */
   enqueue(sessionDbId: number, message: PendingMessage): number {
     const toolUseId = message.toolUseId;
@@ -133,6 +134,30 @@ export class SessionMessageBuffer {
       total += list.length;
     }
     return total;
+  }
+
+  getMessagesByIds(sessionDbId: number, messageIds: number[]): PendingMessageWithId[] {
+    if (messageIds.length === 0) {
+      return [];
+    }
+
+    const lookup = new Map<number, PendingMessageWithId>();
+    for (const buffered of this.buffers.get(sessionDbId) ?? []) {
+      lookup.set(buffered.id, {
+        ...buffered.message,
+        _persistentId: buffered.id,
+        _originalTimestamp: buffered.enqueuedAt,
+      });
+    }
+
+    const messages: PendingMessageWithId[] = [];
+    for (const messageId of messageIds) {
+      const message = lookup.get(messageId);
+      if (message) {
+        messages.push(message);
+      }
+    }
+    return messages;
   }
 
   peekTypes(sessionDbId: number): Array<{ message_type: string; tool_name: string | null }> {
